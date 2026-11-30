@@ -371,6 +371,23 @@ public class BackendTestSuite {
                 JsonArray chs = updated.getAsJsonArray("channels");
                 assertTrue(chs.size() == 3, "Bob sees 3 channels after owner adds dev");
 
+                // Alice invites Bob to the default Voice channel -> Bob receives vc-invite, Bob declines -> Alice receives vc-invite-declined
+                long voiceChId = -1;
+                for (int i = 0; i < chs.size(); i++) {
+                    JsonObject c = chs.get(i).getAsJsonObject();
+                    if ("VOICE".equals(c.get("type").getAsString())) {
+                        voiceChId = c.get("id").getAsLong();
+                        break;
+                    }
+                }
+                assertTrue(voiceChId != -1, "Voice channel exists");
+                wsAlice.send("{\"type\":\"vc-invite\",\"target\":\"Bob\",\"channelId\":" + voiceChId + "}");
+                JsonObject vcInv = waitForType(bobMsgs, "vc-invite");
+                assertEquals("Alice", vcInv.get("from").getAsString(), "Bob receives VC invite from Alice");
+                wsBob.send("{\"type\":\"vc-invite-decline\",\"to\":\"Alice\",\"channelId\":" + voiceChId + "}");
+                JsonObject vcDec = waitForType(aliceMsgs, "vc-invite-declined");
+                assertEquals("Bob", vcDec.get("from").getAsString(), "Alice receives VC invite decline from Bob");
+
                 wsAlice.closeBlocking();
                 wsBob.closeBlocking();
             } finally {

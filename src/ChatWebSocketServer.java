@@ -77,6 +77,8 @@ public class ChatWebSocketServer extends WebSocketServer {
                 case "chat" -> handleChat(client, json);
                 case "join-voice" -> handleJoinVoice(client, json);
                 case "leave-voice" -> state.removeUserFromVoice(client);
+                case "vc-invite" -> handleVcInvite(client, json);
+                case "vc-invite-decline" -> handleVcInviteDecline(client, json);
                 case "webrtc-offer", "webrtc-answer", "webrtc-ice" -> handleWebRtc(client, json);
                 default -> state.sendError(conn, "Unknown message type: " + type);
             }
@@ -347,6 +349,71 @@ public class ChatWebSocketServer extends WebSocketServer {
         participants.add(client.username);
         client.activeVoiceChannelId = channelId;
         state.broadcastServerVoiceList(ch.serverId);
+    }
+
+    private void handleVcInvite(ServerState.ConnectedClient client, JsonObject json) throws SQLException {
+        long channelId = json.get("channelId").getAsLong();
+        String target = json.has("target") && !json.get("target").isJsonNull()
+                ? json.get("target").getAsString().trim() : null;
+        if (target == null || target.isEmpty()) {
+            state.sendError(client.conn, "Target username is required");
+            return;
+        }
+        if (target.equalsIgnoreCase(client.username)) {
+            state.sendError(client.conn, "You cannot invite yourself");
+            return;
+        }
+
+        DatabaseManager db = state.getDb();
+        DatabaseManager.ChannelRecord ch = db.getChannelById(channelId);
+        if (ch == null || !"VOICE".equals(ch.type)) {
+            state.sendError(client.conn, "Voice channel not found");
+            return;
+        }
+        if (!db.isServerMember(ch.serverId, client.userId)) {
+            state.sendError(client.conn, "You are not a member of this server");
+            return;
+        }
+
+        DatabaseManager.ServerRecord srv = db.getServerForUser(ch.serverId, client.userId);
+        boolean delivered = false;
+        for (ServerState.ConnectedClient other : state.getActiveClients().values()) {
+            if (other.username.equalsIgnoreCase(target) && db.isServerMember(ch.serverId, other.userId)) {
+                JsonObject invite = new JsonObject();
+                invite.addProperty("type", "vc-invite");
+                invite.addProperty("serverId", ch.serverId);
+                invite.addProperty("serverName", srv != null ? srv.name : "");
+                invite.addProperty("channelId", ch.id);
+                invite.addProperty("channelName", ch.name);
+                invite.addProperty("from", client.username);
+                state.sendSafe(other.conn, invite.toString());
+                delivered = true;
+            }
+        }
+
+        if (!delivered) {
+            state.sendError(client.conn, target + " is not online in this server");
+        }
+    }
+
+    private void handleVcInviteDecline(ServerState.ConnectedClient client, JsonObject json) {
+        String to = json.has("to") && !json.get("to").isJsonNull()
+                ? json.get("to").getAsString().trim() : null;
+        long channelId = json.has("channelId") && !json.get("channelId").isJsonNull()
+                ? json.get("channelId").getAsLong() : -1;
+        if (to == null || to.isEmpty()) return;
+
+        JsonObject declined = new JsonObject();
+        declined.addProperty("type", "vc-invite-declined");
+        declined.addProperty("from", client.username);
+        declined.addProperty("channelId", channelId);
+        String payload = declined.toString();
+
+        for (ServerState.ConnectedClient other : state.getActiveClients().values()) {
+            if (other.username.equalsIgnoreCase(to)) {
+                state.sendSafe(other.conn, payload);
+            }
+        }
     }
 
     private void handleWebRtc(ServerState.ConnectedClient client, JsonObject json) {
