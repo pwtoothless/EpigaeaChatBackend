@@ -19,6 +19,7 @@ public class DatabaseManager implements AutoCloseable {
 
     private static final String INVITE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     private static final int INVITE_LENGTH = 8;
+    public static final int MAX_MESSAGE_LENGTH = 1_500_000;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final String dbPath;
@@ -773,6 +774,9 @@ public class DatabaseManager implements AutoCloseable {
     public MessageRecord saveMessage(long channelId, long userId, String username, String content) throws SQLException {
         if (content == null || content.trim().isEmpty()) {
             throw new IllegalArgumentException("Message cannot be empty");
+        }
+        if (content.length() > MAX_MESSAGE_LENGTH) {
+            throw new IllegalArgumentException("Message exceeds maximum allowed length");
         }
         synchronized (dbLock) {
             Connection c = getConnection();

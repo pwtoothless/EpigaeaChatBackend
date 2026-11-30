@@ -17,6 +17,9 @@ public class Main {
         HttpServer httpServer = HttpServer.create(new InetSocketAddress(HTTP_PORT), 0);
         httpServer.createContext("/api/login", new LoginHttpHandler(auth));
         httpServer.createContext("/api/register", new RegisterHttpHandler(auth));
+        UploadHttpHandler uploadHandler = new UploadHttpHandler(auth);
+        httpServer.createContext("/api/upload", uploadHandler);
+        httpServer.createContext("/api/uploads/", uploadHandler);
         httpServer.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
 
         ChatWebSocketServer webSocketServer = new ChatWebSocketServer(WS_PORT, state);

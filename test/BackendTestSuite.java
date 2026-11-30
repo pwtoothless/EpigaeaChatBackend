@@ -50,6 +50,7 @@ public class BackendTestSuite {
         testPersistenceAcrossRestart();
         testConcurrencyAndRaceConditions();
         testLiveHttpAndWebSocketFlow();
+        testImageUploadAndMessageSizeGuard();
         System.out.println("ALL " + passed + " BACKEND TEST GROUPS PASSED!");
     }
 
@@ -403,5 +404,95 @@ public class BackendTestSuite {
             }
         }
         throw new AssertionError("Timed out waiting for WS message type: " + type);
+    }
+
+    private static void testImageUploadAndMessageSizeGuard() throws Exception {
+        File dbFile = tempDbFile();
+        java.nio.file.Path uploadDir = Files.createTempDirectory("epigaea-uploads-");
+        uploadDir.toFile().deleteOnExit();
+
+        try (DatabaseManager db = new DatabaseManager(dbFile.getAbsolutePath())) {
+            Authentication auth = new Authentication(db, "SECRET-123");
+            Authentication.AuthResult alice = auth.register("Alice", "pass123", "");
+            assertTrue(alice.success, "Alice registered");
+            Authentication.AuthResult aliceLogin = auth.login("Alice", "pass123");
+            assertTrue(aliceLogin.success && aliceLogin.token != null, "Alice logged in");
+
+            // 1. Message size guard
+            long defaultServerId = db.getUserServers(alice.session.userId).get(0).id;
+            long channelId = db.getServerChannels(defaultServerId).get(0).id;
+            String oversized = "a".repeat(DatabaseManager.MAX_MESSAGE_LENGTH + 1);
+            boolean threw = false;
+            try {
+                db.saveMessage(channelId, alice.session.userId, "Alice", oversized);
+            } catch (IllegalArgumentException e) {
+                threw = true;
+            }
+            assertTrue(threw, "Oversized message rejected");
+
+            // 2. Live HTTP upload & serving
+            HttpServer http = HttpServer.create(new InetSocketAddress(0), 0);
+            int port = http.getAddress().getPort();
+            UploadHttpHandler uploadHandler = new UploadHttpHandler(auth, uploadDir);
+            http.createContext("/api/upload", uploadHandler);
+            http.createContext("/api/uploads/", uploadHandler);
+            http.start();
+
+            try {
+                HttpClient client = HttpClient.newHttpClient();
+                String pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+                String validBody = "{\"dataUrl\":\"data:image/png;base64," + pngB64 + "\"}";
+
+                // Unauthenticated upload rejected
+                HttpResponse<String> unauth = client.send(HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/upload"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(validBody))
+                        .build(), HttpResponse.BodyHandlers.ofString());
+                assertEquals(401, unauth.statusCode(), "Unauthenticated upload rejected");
+
+                // Spoofed magic bytes rejected
+                String spoofBody = "{\"dataUrl\":\"data:image/png;base64,aGVsbG8=\"}";
+                HttpResponse<String> spoof = client.send(HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/upload"))
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Bearer " + aliceLogin.token)
+                        .POST(HttpRequest.BodyPublishers.ofString(spoofBody))
+                        .build(), HttpResponse.BodyHandlers.ofString());
+                assertEquals(400, spoof.statusCode(), "Spoofed image bytes rejected");
+
+                // Valid upload succeeds
+                HttpResponse<String> ok = client.send(HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/upload"))
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", "Bearer " + aliceLogin.token)
+                        .POST(HttpRequest.BodyPublishers.ofString(validBody))
+                        .build(), HttpResponse.BodyHandlers.ofString());
+                assertEquals(201, ok.statusCode(), "Valid upload returns 201");
+                JsonObject json = JsonParser.parseString(ok.body()).getAsJsonObject();
+                String url = json.get("url").getAsString();
+                assertTrue(url.startsWith("/api/uploads/") && url.endsWith(".png"), "Upload URL format");
+
+                // Serve uploaded image
+                HttpResponse<byte[]> fetched = client.send(HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + url))
+                        .GET()
+                        .build(), HttpResponse.BodyHandlers.ofByteArray());
+                assertEquals(200, fetched.statusCode(), "Uploaded image served with 200");
+                assertEquals("image/png", fetched.headers().firstValue("Content-Type").orElse(""), "PNG content-type");
+                assertEquals("nosniff", fetched.headers().firstValue("X-Content-Type-Options").orElse(""), "nosniff header");
+
+                // Path traversal rejected
+                HttpResponse<String> trav = client.send(HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/api/uploads/..%2Ftest.png"))
+                        .GET()
+                        .build(), HttpResponse.BodyHandlers.ofString());
+                assertEquals(400, trav.statusCode(), "Invalid filename rejected");
+            } finally {
+                http.stop(0);
+            }
+        }
+        passed++;
+        System.out.println("[PASS] testImageUploadAndMessageSizeGuard");
     }
 }
