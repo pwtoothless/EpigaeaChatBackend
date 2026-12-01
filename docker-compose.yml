@@ -1,0 +1,17 @@
+services:
+  epigaea-backend:
+    build: .
+    container_name: epigaea-backend
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - DB_PATH=/app/data/epigaea.db
+      # - ADMIN_SECRET=change-me
+    volumes:
+      # On TrueNAS, you can replace 'epigaea_data' with a host path such as:
+      # - /mnt/your-pool/apps/epigaea/data:/app/data
+      - epigaea_data:/app/data
+
+volumes:
+  epigaea_data:

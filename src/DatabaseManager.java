@@ -130,6 +130,22 @@ public class DatabaseManager implements AutoCloseable {
         }
     }
 
+    public static class SessionRecord {
+        public final String token;
+        public final long userId;
+        public final String username;
+        public final boolean isGlobalAdmin;
+        public final long createdAt;
+
+        public SessionRecord(String token, long userId, String username, boolean isGlobalAdmin, long createdAt) {
+            this.token = token;
+            this.userId = userId;
+            this.username = username;
+            this.isGlobalAdmin = isGlobalAdmin;
+            this.createdAt = createdAt;
+        }
+    }
+
     public DatabaseManager() throws SQLException {
         this(resolveDefaultDbPath());
     }
@@ -229,6 +245,16 @@ public class DatabaseManager implements AutoCloseable {
             """);
 
             st.execute("CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id, id DESC);");
+
+            st.execute("""
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    username TEXT NOT NULL,
+                    is_global_admin INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+            """);
         }
 
         // Seed default "Epigaea Home" server if none exists
@@ -393,6 +419,42 @@ public class DatabaseManager implements AutoCloseable {
                             rs.getString("username"),
                             rs.getString("password_hash"),
                             rs.getString("password_salt"),
+                            rs.getInt("is_global_admin") == 1,
+                            rs.getLong("created_at")
+                    );
+                }
+            }
+        }
+    }
+
+    public void saveSession(String token, long userId, String username, boolean isGlobalAdmin, long createdAt)
+            throws SQLException {
+        synchronized (dbLock) {
+            Connection c = getConnection();
+            try (PreparedStatement ps = c.prepareStatement(
+                    "INSERT OR REPLACE INTO sessions (token, user_id, username, is_global_admin, created_at) VALUES (?, ?, ?, ?, ?)")) {
+                ps.setString(1, token);
+                ps.setLong(2, userId);
+                ps.setString(3, username);
+                ps.setInt(4, isGlobalAdmin ? 1 : 0);
+                ps.setLong(5, createdAt);
+                ps.executeUpdate();
+            }
+        }
+    }
+
+    public SessionRecord findSession(String token) throws SQLException {
+        synchronized (dbLock) {
+            Connection c = getConnection();
+            try (PreparedStatement ps = c.prepareStatement(
+                    "SELECT token, user_id, username, is_global_admin, created_at FROM sessions WHERE token = ?")) {
+                ps.setString(1, token);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) return null;
+                    return new SessionRecord(
+                            rs.getString("token"),
+                            rs.getLong("user_id"),
+                            rs.getString("username"),
                             rs.getInt("is_global_admin") == 1,
                             rs.getLong("created_at")
                     );
@@ -863,6 +925,11 @@ public class DatabaseManager implements AutoCloseable {
     public void close() throws SQLException {
         synchronized (dbLock) {
             if (conn != null && !conn.isClosed()) {
+                try (Statement st = conn.createStatement()) {
+                    st.execute("PRAGMA wal_checkpoint(TRUNCATE);");
+                } catch (SQLException ignored) {
+                    // Best-effort checkpoint before closing
+                }
                 conn.close();
             }
         }

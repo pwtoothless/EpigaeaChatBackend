@@ -172,9 +172,13 @@ public class BackendTestSuite {
         File dbFile = tempDbFile();
         long channelId;
         long aliceId;
+        String savedToken;
         try (DatabaseManager db = new DatabaseManager(dbFile.getAbsolutePath())) {
             Authentication auth = new Authentication(db, "SECRET-123");
             aliceId = auth.register("Alice", "pw", "").session.userId;
+            Authentication.AuthResult loginRes = auth.login("Alice", "pw");
+            assertTrue(loginRes.success && loginRes.token != null, "Initial login succeeds");
+            savedToken = loginRes.token;
             DatabaseManager.ServerRecord srv = db.createServer(aliceId, "PersistLand");
             channelId = db.getServerChannels(srv.id).stream().filter(c -> "TEXT".equals(c.type)).findFirst().get().id;
             db.saveMessage(channelId, aliceId, "Alice", "Hello 1");
@@ -184,6 +188,7 @@ public class BackendTestSuite {
         // Reopen DB file
         try (DatabaseManager db2 = new DatabaseManager(dbFile.getAbsolutePath())) {
             Authentication auth2 = new Authentication(db2, "SECRET-123");
+            assertTrue(auth2.validateToken(savedToken) != null, "Session token persists across restart");
             assertTrue(auth2.login("Alice", "pw").success, "User persists across restart");
             List<DatabaseManager.MessageRecord> msgs = db2.getChannelMessages(channelId, aliceId, 50);
             assertEquals(2, msgs.size(), "Messages persist across restart");

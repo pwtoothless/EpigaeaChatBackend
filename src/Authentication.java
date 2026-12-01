@@ -140,7 +140,9 @@ public class Authentication {
             byte[] tokenBytes = new byte[32];
             RANDOM.nextBytes(tokenBytes);
             String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
-            SessionInfo session = new SessionInfo(user.id, user.username, user.isGlobalAdmin, System.currentTimeMillis());
+            long now = System.currentTimeMillis();
+            db.saveSession(token, user.id, user.username, user.isGlobalAdmin, now);
+            SessionInfo session = new SessionInfo(user.id, user.username, user.isGlobalAdmin, now);
             sessions.put(token, session);
             return AuthResult.ok("Login successful", token, session);
         } catch (SQLException e) {
@@ -151,7 +153,22 @@ public class Authentication {
 
     public SessionInfo validateToken(String token) {
         if (token == null || token.isBlank()) return null;
-        return sessions.get(token);
+        SessionInfo cached = sessions.get(token);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            DatabaseManager.SessionRecord record = db.findSession(token);
+            if (record == null) {
+                return null;
+            }
+            SessionInfo session = new SessionInfo(record.userId, record.username, record.isGlobalAdmin, record.createdAt);
+            sessions.putIfAbsent(token, session);
+            return session;
+        } catch (SQLException e) {
+            e.printStackTrace();
+            return null;
+        }
     }
 
     private static String hashPassword(String password, byte[] salt) {
