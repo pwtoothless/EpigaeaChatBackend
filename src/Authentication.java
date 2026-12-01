@@ -19,9 +19,12 @@ public class Authentication {
     private static final int HASH_BITS = 256;
     private static final int PBKDF2_ITERATIONS = 65536;
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final String DEFAULT_ADMIN_SALT_B64 = "SpEs5xhjtAXSfzmoUcaAHQ==";
+    private static final String DEFAULT_ADMIN_HASH_B64 = "PyA/04JWEYBnUmhyFwHhxNzvp8Yzg/sSNxX+8tOnwg8=";
 
     private final DatabaseManager db;
-    private final String adminSecret;
+    private final byte[] adminSalt;
+    private final String adminHash;
     private final Map<String, SessionInfo> sessions = new ConcurrentHashMap<>();
 
     public static class SessionInfo {
@@ -67,17 +70,25 @@ public class Authentication {
     }
 
     public Authentication(DatabaseManager db) {
-        this(db, resolveAdminSecret());
+        this.db = db;
+        String env = System.getenv("ADMIN_SECRET");
+        if (env != null && !env.isBlank()) {
+            byte[] salt = new byte[SALT_BYTES];
+            RANDOM.nextBytes(salt);
+            this.adminSalt = salt;
+            this.adminHash = hashPassword(env.trim(), salt);
+        } else {
+            this.adminSalt = Base64.getDecoder().decode(DEFAULT_ADMIN_SALT_B64);
+            this.adminHash = DEFAULT_ADMIN_HASH_B64;
+        }
     }
 
     public Authentication(DatabaseManager db, String adminSecret) {
         this.db = db;
-        this.adminSecret = adminSecret;
-    }
-
-    private static String resolveAdminSecret() {
-        String env = System.getenv("ADMIN_SECRET");
-        return (env != null && !env.isBlank()) ? env.trim() : "EPIGAEA-ADMIN";
+        byte[] salt = new byte[SALT_BYTES];
+        RANDOM.nextBytes(salt);
+        this.adminSalt = salt;
+        this.adminHash = hashPassword(adminSecret, salt);
     }
 
     public AuthResult register(String rawUsername, String rawPassword, String rawAdminCode) {
@@ -94,9 +105,10 @@ public class Authentication {
 
         boolean isGlobalAdmin = false;
         if (rawAdminCode != null && !rawAdminCode.trim().isEmpty()) {
+            String candidateAdminHash = hashPassword(rawAdminCode.trim(), adminSalt);
             if (!MessageDigest.isEqual(
-                    rawAdminCode.trim().getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                    adminSecret.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                    candidateAdminHash.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                    adminHash.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
                 return AuthResult.fail(403, "Invalid admin secret code");
             }
             isGlobalAdmin = true;
