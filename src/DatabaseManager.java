@@ -238,6 +238,22 @@ public class DatabaseManager implements AutoCloseable {
         }
     }
 
+    public static class SessionRecord {
+        public final String token;
+        public final long userId;
+        public final String username;
+        public final boolean isGlobalAdmin;
+        public final long createdAt;
+
+        public SessionRecord(String token, long userId, String username, boolean isGlobalAdmin, long createdAt) {
+            this.token = token;
+            this.userId = userId;
+            this.username = username;
+            this.isGlobalAdmin = isGlobalAdmin;
+            this.createdAt = createdAt;
+        }
+    }
+
     public DatabaseManager() throws SQLException {
         this(resolveDefaultDbPath());
     }
@@ -337,8 +353,6 @@ public class DatabaseManager implements AutoCloseable {
             """);
 
             st.execute("CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(channel_id, id DESC);");
-<<<<<<< Updated upstream
-=======
 
             st.execute("""
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -370,7 +384,6 @@ public class DatabaseManager implements AutoCloseable {
                     PRIMARY KEY (message_id, user_id, emoji)
                 );
             """);
->>>>>>> Stashed changes
         }
 
         // Safe column migrations for existing databases
@@ -574,8 +587,6 @@ public class DatabaseManager implements AutoCloseable {
         }
     }
 
-<<<<<<< Updated upstream
-=======
     public UserRecord updateUserProfile(long userId, String avatarUrl, String bio) throws SQLException {
         String cleanBio = bio == null ? "" : bio.trim();
         if (cleanBio.length() > 300) {
@@ -647,7 +658,6 @@ public class DatabaseManager implements AutoCloseable {
         }
     }
 
->>>>>>> Stashed changes
     public List<ServerRecord> getUserServers(long userId) throws SQLException {
         synchronized (dbLock) {
             Connection c = getConnection();
@@ -1535,6 +1545,11 @@ public class DatabaseManager implements AutoCloseable {
     public void close() throws SQLException {
         synchronized (dbLock) {
             if (conn != null && !conn.isClosed()) {
+                try (Statement st = conn.createStatement()) {
+                    st.execute("PRAGMA wal_checkpoint(TRUNCATE);");
+                } catch (SQLException ignored) {
+                    // Best-effort checkpoint before closing
+                }
                 conn.close();
             }
         }

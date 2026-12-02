@@ -32,7 +32,18 @@ public class Main {
         
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             httpServer.stop(0); // Stop immediately (0 seconds delay)
-            //executor.shutdownNow(); // Force non-daemon worker threads to close
+            try {
+                webSocketServer.stop(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+            try {
+                db.close();
+            } catch (SQLException e) {
+                e.printStackTrace();
+            }
         }));
     }
 }
