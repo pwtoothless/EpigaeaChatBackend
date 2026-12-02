@@ -51,6 +51,7 @@ public class BackendTestSuite {
         testConcurrencyAndRaceConditions();
         testLiveHttpAndWebSocketFlow();
         testImageUploadAndMessageSizeGuard();
+        testMessagingAndProfileEnhancements();
         System.out.println("ALL " + passed + " BACKEND TEST GROUPS PASSED!");
     }
 
@@ -511,5 +512,148 @@ public class BackendTestSuite {
         }
         passed++;
         System.out.println("[PASS] testImageUploadAndMessageSizeGuard");
+    }
+
+    private static void testMessagingAndProfileEnhancements() throws Exception {
+        File dbFile = tempDbFile();
+        try (DatabaseManager db = new DatabaseManager(dbFile.getAbsolutePath())) {
+            Authentication auth = new Authentication(db, "SECRET-123");
+            Authentication.AuthResult alice = auth.register("Alice", "pass123", "");
+            Authentication.AuthResult bob = auth.register("Bob", "pass123", "");
+            Authentication.AuthResult admin = auth.register("Admin", "pass123", "SECRET-123");
+            assertTrue(alice.success && bob.success && admin.success, "Users registered");
+
+            long aliceId = alice.session.userId;
+            long bobId = bob.session.userId;
+            long adminId = admin.session.userId;
+
+            // Alice creates a server and Bob joins it
+            DatabaseManager.ServerRecord srv = db.createServer(aliceId, "Enhancement Hub");
+            db.joinServerByCode(bobId, srv.inviteCode);
+            long textChId = db.getServerChannels(srv.id).get(0).id;
+
+            // 1. User Profile update & validation
+            DatabaseManager.UserRecord updatedAlice = db.updateUserProfile(aliceId, "/api/uploads/avatar1.png", "Hello world!");
+            assertEquals("/api/uploads/avatar1.png", updatedAlice.avatarUrl, "Avatar saved");
+            assertEquals("Hello world!", updatedAlice.bio, "Bio saved");
+            boolean badBio = false;
+            try { db.updateUserProfile(aliceId, null, "x".repeat(301)); } catch (IllegalArgumentException e) { badBio = true; }
+            assertTrue(badBio, "Overlong bio rejected");
+
+            // 2. Edit message + See Original (multiple edits preserve originalContent)
+            DatabaseManager.MessageRecord m1 = db.saveMessage(textChId, aliceId, "Alice", "Original text");
+            DatabaseManager.MessageRecord m1Edit1 = db.editMessage(m1.id, aliceId, "First edit");
+            assertEquals("First edit", m1Edit1.content, "First edit updated content");
+            assertEquals("Original text", m1Edit1.originalContent, "First edit preserved original");
+            assertTrue(m1Edit1.editedAt != null, "editedAt set");
+
+            DatabaseManager.MessageRecord m1Edit2 = db.editMessage(m1.id, aliceId, "Second edit");
+            assertEquals("Second edit", m1Edit2.content, "Second edit updated content");
+            assertEquals("Original text", m1Edit2.originalContent, "Second edit still preserves very first original");
+
+            boolean nonAuthorEdit = false;
+            try { db.editMessage(m1.id, bobId, "Hacked"); } catch (SecurityException e) { nonAuthorEdit = true; }
+            assertTrue(nonAuthorEdit, "Non-author edit rejected");
+
+            // 3. Reply with & without mention + delete parent fallback
+            DatabaseManager.MessageRecord r1 = db.saveMessage(textChId, bobId, "Bob", "Replying with mention", m1.id, true);
+            assertEquals(m1.id, r1.replyToId, "Reply linked to parent");
+            assertTrue(r1.replyMention, "Reply mention flag preserved");
+            assertEquals("Alice", r1.replyToUsername, "Reply parent username loaded");
+
+            DatabaseManager.MessageRecord m2 = db.saveMessage(textChId, bobId, "Bob", "Bob msg for admin delete");
+            // Non-admin Bob cannot delete Alice's message
+            boolean nonAdminDel = false;
+            try { db.deleteMessage(m1.id, bobId); } catch (SecurityException e) { nonAdminDel = true; }
+            assertTrue(nonAdminDel, "Regular member cannot delete another user's message");
+
+            // Global Admin can delete Bob's message; Server Owner (Alice) can delete her own or Bob's
+            db.deleteMessage(m2.id, adminId);
+            db.deleteMessage(m1.id, aliceId);
+            List<DatabaseManager.MessageRecord> afterDel = db.getChannelMessages(textChId, bobId, 50);
+            assertEquals(1, afterDel.size(), "Only reply r1 remains");
+            assertTrue(afterDel.get(0).replyToDeleted, "Child reply marks deleted parent");
+
+            // 4. Read receipts & unread counts
+            DatabaseManager.MessageRecord m3 = db.saveMessage(textChId, aliceId, "Alice", "Unread for Bob");
+            assertEquals(1, db.getUnreadCountsForServer(srv.id, bobId).get(textChId).intValue(), "Bob has 1 unread (m3)");
+            assertEquals(1, db.getUnreadCountsForServer(srv.id, aliceId).get(textChId).intValue(), "Alice has 1 unread (r1 from Bob, excludes own m3)");
+            db.markChannelRead(textChId, bobId, m3.id);
+            db.markChannelRead(textChId, bobId, r1.id); // older ID must not regress watermark
+            db.markChannelRead(textChId, aliceId, m3.id);
+            List<DatabaseManager.ReadReceiptRecord> receipts = db.getChannelReadReceipts(textChId);
+            assertEquals(2, receipts.size(), "2 receipts in channel");
+            DatabaseManager.ReadReceiptRecord bobReceipt = receipts.stream().filter(r -> r.userId == bobId).findFirst().orElseThrow();
+            assertEquals(m3.id, bobReceipt.lastReadMessageId, "Watermark did not regress");
+            assertEquals(0, db.getUnreadCountsForServer(srv.id, bobId).get(textChId).intValue(), "Unread cleared after markChannelRead");
+            assertEquals(0, db.getUnreadCountsForServer(srv.id, aliceId).get(textChId).intValue(), "Alice unread cleared");
+
+            // 5. Emoji reactions & Pinning
+            DatabaseManager.ReactionUpdateResult rxAdd = db.toggleReaction(m3.id, bobId, "Bob", "👍");
+            assertEquals(1, rxAdd.reactions.size(), "1 reaction added");
+            DatabaseManager.ReactionUpdateResult rxRem = db.toggleReaction(m3.id, bobId, "Bob", "👍");
+            assertEquals(0, rxRem.reactions.size(), "Reaction toggled off");
+
+            boolean nonAdminPin = false;
+            try { db.setMessagePinned(m3.id, bobId, "Bob", true); } catch (SecurityException e) { nonAdminPin = true; }
+            assertTrue(nonAdminPin, "Non-admin cannot pin");
+            DatabaseManager.MessageRecord pinned = db.setMessagePinned(m3.id, aliceId, "Alice", true);
+            assertTrue(pinned.isPinned, "Owner pinned message");
+            assertEquals(1, db.getPinnedMessages(textChId, bobId).size(), "Pinned message returned");
+
+            // 6. Live WebSocket broadcasts for new message types
+            Authentication.AuthResult aliceLogin = auth.login("Alice", "pass123");
+            Authentication.AuthResult bobLogin = auth.login("Bob", "pass123");
+            ServerState state = new ServerState(db, auth);
+            ChatWebSocketServer ws = new ChatWebSocketServer(0, state);
+            ws.start();
+            long deadline = System.currentTimeMillis() + 5000;
+            while (ws.getPort() <= 0 && System.currentTimeMillis() < deadline) Thread.sleep(20);
+            int wsPort = ws.getPort();
+
+            try {
+                BlockingQueue<JsonObject> aliceQ = new LinkedBlockingQueue<>();
+                BlockingQueue<JsonObject> bobQ = new LinkedBlockingQueue<>();
+                WebSocketClient wsAlice = connectWs(wsPort, aliceQ);
+                WebSocketClient wsBob = connectWs(wsPort, bobQ);
+
+                wsAlice.send("{\"type\":\"join\",\"token\":\"" + aliceLogin.token + "\"}");
+                wsBob.send("{\"type\":\"join\",\"token\":\"" + bobLogin.token + "\"}");
+                waitForType(aliceQ, "init");
+                waitForType(bobQ, "init");
+
+                wsAlice.send("{\"type\":\"select-server\",\"serverId\":" + srv.id + "}");
+                wsBob.send("{\"type\":\"select-server\",\"serverId\":" + srv.id + "}");
+                waitForType(aliceQ, "server-state");
+                waitForType(bobQ, "server-state");
+
+                wsAlice.send("{\"type\":\"typing\",\"channelId\":" + textChId + ",\"isTyping\":true}");
+                JsonObject typingMsg = waitForType(bobQ, "typing");
+                assertEquals("Alice", typingMsg.get("username").getAsString(), "Bob sees Alice typing");
+
+                wsAlice.send("{\"type\":\"edit-message\",\"messageId\":" + m3.id + ",\"message\":\"Edited via WS\"}");
+                JsonObject editedMsg = waitForType(bobQ, "message-edited");
+                assertEquals("Edited via WS", editedMsg.getAsJsonObject("message").get("message").getAsString(), "Bob receives edit");
+
+                wsBob.send("{\"type\":\"toggle-reaction\",\"messageId\":" + m3.id + ",\"emoji\":\"🔥\"}");
+                JsonObject rxMsg = waitForType(aliceQ, "reaction-updated");
+                assertEquals(1, rxMsg.getAsJsonArray("reactions").size(), "Alice receives reaction");
+
+                wsAlice.send("{\"type\":\"update-profile\",\"avatarUrl\":\"/api/uploads/new.png\",\"bio\":\"Updated bio\"}");
+                JsonObject profMsg = waitForType(bobQ, "profile-updated");
+                assertEquals("Updated bio", profMsg.get("bio").getAsString(), "Bob receives profile update");
+
+                wsAlice.send("{\"type\":\"delete-message\",\"messageId\":" + m3.id + "}");
+                JsonObject delMsg = waitForType(bobQ, "message-deleted");
+                assertEquals(m3.id, delMsg.get("messageId").getAsLong(), "Bob receives delete");
+
+                wsAlice.closeBlocking();
+                wsBob.closeBlocking();
+            } finally {
+                ws.stop(500);
+            }
+        }
+        passed++;
+        System.out.println("[PASS] testMessagingAndProfileEnhancements");
     }
 }
