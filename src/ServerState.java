@@ -114,8 +114,82 @@ public class ServerState {
         obj.addProperty("channelId", m.channelId);
         obj.addProperty("userId", m.userId);
         obj.addProperty("username", m.username);
+        if (m.avatarUrl != null) {
+            obj.addProperty("avatarUrl", m.avatarUrl);
+        }
         obj.addProperty("message", m.content);
         obj.addProperty("timestamp", m.createdAt);
+        if (m.editedAt != null) {
+            obj.addProperty("editedAt", m.editedAt);
+        }
+        if (m.originalContent != null) {
+            obj.addProperty("originalContent", m.originalContent);
+        }
+        if (m.replyToId != null || m.replyToDeleted) {
+            if (m.replyToId != null) {
+                obj.addProperty("replyToId", m.replyToId);
+            }
+            obj.addProperty("replyMention", m.replyMention);
+            JsonObject replyObj = new JsonObject();
+            if (m.replyToId != null) {
+                replyObj.addProperty("id", m.replyToId);
+            }
+            replyObj.addProperty("deleted", m.replyToDeleted || m.replyToUsername == null);
+            if (!m.replyToDeleted && m.replyToUsername != null) {
+                replyObj.addProperty("username", m.replyToUsername);
+                replyObj.addProperty("content", m.replyToContent != null ? m.replyToContent : "");
+            }
+            obj.add("replyTo", replyObj);
+        }
+        obj.addProperty("isPinned", m.isPinned);
+        if (m.pinnedBy != null) {
+            obj.addProperty("pinnedBy", m.pinnedBy);
+        }
+        if (m.pinnedAt != null) {
+            obj.addProperty("pinnedAt", m.pinnedAt);
+        }
+        obj.add("reactions", reactionsToJson(m.reactions));
+        return obj;
+    }
+
+    public JsonArray reactionsToJson(List<DatabaseManager.ReactionRecord> reactions) {
+        JsonArray arr = new JsonArray();
+        if (reactions == null) return arr;
+        for (DatabaseManager.ReactionRecord r : reactions) {
+            JsonObject obj = new JsonObject();
+            obj.addProperty("emoji", r.emoji);
+            obj.addProperty("count", r.users.size());
+            obj.add("users", gson.toJsonTree(r.users));
+            arr.add(obj);
+        }
+        return arr;
+    }
+
+    public JsonArray readReceiptsToJson(List<DatabaseManager.ReadReceiptRecord> receipts) {
+        JsonArray arr = new JsonArray();
+        if (receipts == null) return arr;
+        for (DatabaseManager.ReadReceiptRecord r : receipts) {
+            JsonObject obj = new JsonObject();
+            obj.addProperty("channelId", r.channelId);
+            obj.addProperty("userId", r.userId);
+            obj.addProperty("username", r.username);
+            if (r.avatarUrl != null) {
+                obj.addProperty("avatarUrl", r.avatarUrl);
+            }
+            obj.addProperty("lastReadMessageId", r.lastReadMessageId);
+            obj.addProperty("readAt", r.readAt);
+            arr.add(obj);
+        }
+        return arr;
+    }
+
+    public JsonObject unreadCountsToJson(Map<Long, Integer> counts) {
+        JsonObject obj = new JsonObject();
+        if (counts != null) {
+            for (Map.Entry<Long, Integer> e : counts.entrySet()) {
+                obj.addProperty(String.valueOf(e.getKey()), e.getValue());
+            }
+        }
         return obj;
     }
 
@@ -143,6 +217,10 @@ public class ServerState {
             obj.addProperty("username", m.username);
             obj.addProperty("role", m.role);
             obj.addProperty("isGlobalAdmin", m.isGlobalAdmin);
+            if (m.avatarUrl != null) {
+                obj.addProperty("avatarUrl", m.avatarUrl);
+            }
+            obj.addProperty("bio", m.bio != null ? m.bio : "");
             arr.add(obj);
         }
         return arr;
@@ -236,6 +314,133 @@ public class ServerState {
             if (client.activeServerId == serverId) {
                 sendSafe(client.conn, payload);
             }
+        }
+    }
+
+    public void broadcastMessageEdited(long serverId, DatabaseManager.MessageRecord msg) {
+        JsonObject out = new JsonObject();
+        out.addProperty("type", "message-edited");
+        out.addProperty("serverId", serverId);
+        out.addProperty("channelId", msg.channelId);
+        out.add("message", messageToJson(msg, serverId));
+        String payload = out.toString();
+
+        for (ConnectedClient client : activeClients.values()) {
+            if (client.activeServerId == serverId) {
+                sendSafe(client.conn, payload);
+            }
+        }
+    }
+
+    public void broadcastMessageDeleted(long serverId, long channelId, long messageId) {
+        JsonObject out = new JsonObject();
+        out.addProperty("type", "message-deleted");
+        out.addProperty("serverId", serverId);
+        out.addProperty("channelId", channelId);
+        out.addProperty("messageId", messageId);
+        String payload = out.toString();
+
+        for (ConnectedClient client : activeClients.values()) {
+            if (client.activeServerId == serverId) {
+                sendSafe(client.conn, payload);
+            }
+        }
+    }
+
+    public void broadcastReadReceipt(long serverId, DatabaseManager.ReadReceiptRecord receipt) {
+        if (receipt == null) return;
+        JsonObject out = new JsonObject();
+        out.addProperty("type", "read-receipt");
+        out.addProperty("serverId", serverId);
+        out.addProperty("channelId", receipt.channelId);
+        out.addProperty("userId", receipt.userId);
+        out.addProperty("username", receipt.username);
+        if (receipt.avatarUrl != null) {
+            out.addProperty("avatarUrl", receipt.avatarUrl);
+        }
+        out.addProperty("lastReadMessageId", receipt.lastReadMessageId);
+        out.addProperty("readAt", receipt.readAt);
+        String payload = out.toString();
+
+        for (ConnectedClient client : activeClients.values()) {
+            if (client.activeServerId == serverId) {
+                sendSafe(client.conn, payload);
+            }
+        }
+    }
+
+    public void broadcastTyping(long serverId, long channelId, String username, boolean isTyping, WebSocket excludeConn) {
+        JsonObject out = new JsonObject();
+        out.addProperty("type", "typing");
+        out.addProperty("serverId", serverId);
+        out.addProperty("channelId", channelId);
+        out.addProperty("username", username);
+        out.addProperty("isTyping", isTyping);
+        String payload = out.toString();
+
+        for (ConnectedClient client : activeClients.values()) {
+            if (client.conn != excludeConn && client.activeServerId == serverId) {
+                sendSafe(client.conn, payload);
+            }
+        }
+    }
+
+    public void broadcastReactionUpdated(long serverId, DatabaseManager.ReactionUpdateResult res) {
+        JsonObject out = new JsonObject();
+        out.addProperty("type", "reaction-updated");
+        out.addProperty("serverId", serverId);
+        out.addProperty("channelId", res.channelId);
+        out.addProperty("messageId", res.messageId);
+        out.add("reactions", reactionsToJson(res.reactions));
+        String payload = out.toString();
+
+        for (ConnectedClient client : activeClients.values()) {
+            if (client.activeServerId == serverId) {
+                sendSafe(client.conn, payload);
+            }
+        }
+    }
+
+    public void broadcastMessagePinned(long serverId, DatabaseManager.MessageRecord msg) {
+        JsonObject out = new JsonObject();
+        out.addProperty("type", "message-pinned");
+        out.addProperty("serverId", serverId);
+        out.addProperty("channelId", msg.channelId);
+        out.addProperty("messageId", msg.id);
+        out.addProperty("isPinned", msg.isPinned);
+        if (msg.pinnedBy != null) {
+            out.addProperty("pinnedBy", msg.pinnedBy);
+        }
+        if (msg.pinnedAt != null) {
+            out.addProperty("pinnedAt", msg.pinnedAt);
+        }
+        out.add("message", messageToJson(msg, serverId));
+        String payload = out.toString();
+
+        for (ConnectedClient client : activeClients.values()) {
+            if (client.activeServerId == serverId) {
+                sendSafe(client.conn, payload);
+            }
+        }
+    }
+
+    public void broadcastProfileUpdated(DatabaseManager.UserRecord user) {
+        JsonObject out = new JsonObject();
+        out.addProperty("type", "profile-updated");
+        out.addProperty("userId", user.id);
+        out.addProperty("username", user.username);
+        if (user.avatarUrl != null) {
+            out.addProperty("avatarUrl", user.avatarUrl);
+        }
+        out.addProperty("bio", user.bio != null ? user.bio : "");
+        String payload = out.toString();
+
+        for (ConnectedClient client : activeClients.values()) {
+            try {
+                if (client.userId == user.id || (client.activeServerId != -1 && db.isServerMember(client.activeServerId, user.id))) {
+                    sendSafe(client.conn, payload);
+                }
+            } catch (SQLException ignored) {}
         }
     }
 

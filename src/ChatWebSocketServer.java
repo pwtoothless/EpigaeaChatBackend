@@ -75,6 +75,13 @@ public class ChatWebSocketServer extends WebSocketServer {
                 case "create-channel" -> handleCreateChannel(client, json);
                 case "delete-channel" -> handleDeleteChannel(client, json);
                 case "chat" -> handleChat(client, json);
+                case "edit-message" -> handleEditMessage(client, json);
+                case "delete-message" -> handleDeleteMessage(client, json);
+                case "mark-read" -> handleMarkRead(client, json);
+                case "typing" -> handleTyping(client, json);
+                case "toggle-reaction" -> handleToggleReaction(client, json);
+                case "pin-message" -> handlePinMessage(client, json);
+                case "update-profile" -> handleUpdateProfile(client, json);
                 case "join-voice" -> handleJoinVoice(client, json);
                 case "leave-voice" -> state.removeUserFromVoice(client);
                 case "vc-invite" -> handleVcInvite(client, json);
@@ -102,6 +109,7 @@ public class ChatWebSocketServer extends WebSocketServer {
         state.getActiveClients().put(conn, client);
 
         DatabaseManager db = state.getDb();
+        DatabaseManager.UserRecord userRec = db.findUserById(client.userId);
         List<DatabaseManager.ServerRecord> servers = db.getUserServers(client.userId);
         if (!servers.isEmpty()) {
             DatabaseManager.ServerRecord first = servers.get(0);
@@ -115,6 +123,10 @@ public class ChatWebSocketServer extends WebSocketServer {
             userObj.addProperty("id", client.userId);
             userObj.addProperty("username", client.username);
             userObj.addProperty("isGlobalAdmin", client.isGlobalAdmin);
+            if (userRec != null && userRec.avatarUrl != null) {
+                userObj.addProperty("avatarUrl", userRec.avatarUrl);
+            }
+            userObj.addProperty("bio", userRec != null ? userRec.bio : "");
             init.add("user", userObj);
             init.add("servers", buildServersArray(servers, client.userId));
 
@@ -128,6 +140,10 @@ public class ChatWebSocketServer extends WebSocketServer {
             userObj.addProperty("id", client.userId);
             userObj.addProperty("username", client.username);
             userObj.addProperty("isGlobalAdmin", client.isGlobalAdmin);
+            if (userRec != null && userRec.avatarUrl != null) {
+                userObj.addProperty("avatarUrl", userRec.avatarUrl);
+            }
+            userObj.addProperty("bio", userRec != null ? userRec.bio : "");
             init.add("user", userObj);
             init.add("servers", new JsonArray());
             state.sendSafe(conn, init.toString());
@@ -179,6 +195,8 @@ public class ChatWebSocketServer extends WebSocketServer {
         out.addProperty("serverId", ch.serverId);
         out.addProperty("channelId", ch.id);
         out.add("messages", state.messagesToJson(history, ch.serverId));
+        out.add("readReceipts", state.readReceiptsToJson(db.getChannelReadReceipts(ch.id)));
+        out.add("pinnedMessages", state.messagesToJson(db.getPinnedMessages(ch.id, client.userId), ch.serverId));
         state.sendSafe(client.conn, out.toString());
     }
 
@@ -302,6 +320,10 @@ public class ChatWebSocketServer extends WebSocketServer {
                 ? json.get("channelId").getAsLong() : client.activeTextChannelId;
         String content = json.has("message") && !json.get("message").isJsonNull()
                 ? json.get("message").getAsString() : null;
+        Long replyToId = (json.has("replyToId") && !json.get("replyToId").isJsonNull())
+                ? json.get("replyToId").getAsLong() : null;
+        boolean replyMention = json.has("replyMention") && !json.get("replyMention").isJsonNull()
+                && json.get("replyMention").getAsBoolean();
 
         DatabaseManager db = state.getDb();
         DatabaseManager.ChannelRecord ch = db.getChannelById(channelId);
@@ -309,8 +331,90 @@ public class ChatWebSocketServer extends WebSocketServer {
             state.sendError(client.conn, "Text channel does not exist");
             return;
         }
-        DatabaseManager.MessageRecord saved = db.saveMessage(channelId, client.userId, client.username, content);
+        DatabaseManager.MessageRecord saved = db.saveMessage(
+                channelId, client.userId, client.username, content, replyToId, replyMention);
         state.broadcastChatMessage(ch.serverId, saved);
+    }
+
+    private void handleEditMessage(ServerState.ConnectedClient client, JsonObject json) throws SQLException {
+        long messageId = json.get("messageId").getAsLong();
+        String newContent = json.has("message") && !json.get("message").isJsonNull()
+                ? json.get("message").getAsString() : null;
+        DatabaseManager db = state.getDb();
+        DatabaseManager.MessageRecord updated = db.editMessage(messageId, client.userId, newContent);
+        if (updated != null) {
+            DatabaseManager.ChannelRecord ch = db.getChannelById(updated.channelId);
+            if (ch != null) {
+                state.broadcastMessageEdited(ch.serverId, updated);
+            }
+        }
+    }
+
+    private void handleDeleteMessage(ServerState.ConnectedClient client, JsonObject json) throws SQLException {
+        long messageId = json.get("messageId").getAsLong();
+        DatabaseManager.DeletedMessageInfo deleted = state.getDb().deleteMessage(messageId, client.userId);
+        state.broadcastMessageDeleted(deleted.serverId, deleted.channelId, deleted.messageId);
+    }
+
+    private void handleMarkRead(ServerState.ConnectedClient client, JsonObject json) throws SQLException {
+        long channelId = json.get("channelId").getAsLong();
+        long lastReadMessageId = json.get("lastReadMessageId").getAsLong();
+        if (lastReadMessageId <= 0) return;
+
+        DatabaseManager db = state.getDb();
+        DatabaseManager.ChannelRecord ch = db.getChannelById(channelId);
+        if (ch == null || !"TEXT".equals(ch.type)) return;
+
+        DatabaseManager.ReadReceiptRecord receipt = db.markChannelRead(channelId, client.userId, lastReadMessageId);
+        state.broadcastReadReceipt(ch.serverId, receipt);
+    }
+
+    private void handleTyping(ServerState.ConnectedClient client, JsonObject json) throws SQLException {
+        long channelId = json.has("channelId") && !json.get("channelId").isJsonNull()
+                ? json.get("channelId").getAsLong() : client.activeTextChannelId;
+        boolean isTyping = json.has("isTyping") && !json.get("isTyping").isJsonNull()
+                && json.get("isTyping").getAsBoolean();
+
+        DatabaseManager db = state.getDb();
+        DatabaseManager.ChannelRecord ch = db.getChannelById(channelId);
+        if (ch == null || !"TEXT".equals(ch.type)) return;
+        if (!db.isServerMember(ch.serverId, client.userId)) return;
+
+        state.broadcastTyping(ch.serverId, channelId, client.username, isTyping, client.conn);
+    }
+
+    private void handleToggleReaction(ServerState.ConnectedClient client, JsonObject json) throws SQLException {
+        long messageId = json.get("messageId").getAsLong();
+        String emoji = json.has("emoji") && !json.get("emoji").isJsonNull()
+                ? json.get("emoji").getAsString() : null;
+        DatabaseManager.ReactionUpdateResult res = state.getDb().toggleReaction(
+                messageId, client.userId, client.username, emoji);
+        state.broadcastReactionUpdated(res.serverId, res);
+    }
+
+    private void handlePinMessage(ServerState.ConnectedClient client, JsonObject json) throws SQLException {
+        long messageId = json.get("messageId").getAsLong();
+        boolean pinned = json.has("pinned") && !json.get("pinned").isJsonNull()
+                && json.get("pinned").getAsBoolean();
+        DatabaseManager db = state.getDb();
+        DatabaseManager.MessageRecord updated = db.setMessagePinned(messageId, client.userId, client.username, pinned);
+        if (updated != null) {
+            DatabaseManager.ChannelRecord ch = db.getChannelById(updated.channelId);
+            if (ch != null) {
+                state.broadcastMessagePinned(ch.serverId, updated);
+            }
+        }
+    }
+
+    private void handleUpdateProfile(ServerState.ConnectedClient client, JsonObject json) throws SQLException {
+        String avatarUrl = json.has("avatarUrl") && !json.get("avatarUrl").isJsonNull()
+                ? json.get("avatarUrl").getAsString() : null;
+        String bio = json.has("bio") && !json.get("bio").isJsonNull()
+                ? json.get("bio").getAsString() : "";
+        DatabaseManager.UserRecord updated = state.getDb().updateUserProfile(client.userId, avatarUrl, bio);
+        if (updated != null) {
+            state.broadcastProfileUpdated(updated);
+        }
     }
 
     private void handleJoinVoice(ServerState.ConnectedClient client, JsonObject json) throws SQLException {
@@ -466,9 +570,14 @@ public class ChatWebSocketServer extends WebSocketServer {
         if (activeTextId != -1) {
             List<DatabaseManager.MessageRecord> history = db.getChannelMessages(activeTextId, client.userId, HISTORY_LIMIT);
             out.add("messages", state.messagesToJson(history, srv.id));
+            out.add("readReceipts", state.readReceiptsToJson(db.getChannelReadReceipts(activeTextId)));
+            out.add("pinnedMessages", state.messagesToJson(db.getPinnedMessages(activeTextId, client.userId), srv.id));
         } else {
             out.add("messages", new JsonArray());
+            out.add("readReceipts", new JsonArray());
+            out.add("pinnedMessages", new JsonArray());
         }
+        out.add("unreadCounts", state.unreadCountsToJson(db.getUnreadCountsForServer(srv.id, client.userId)));
         out.add("members", state.membersToJson(db.getServerMembers(srv.id)));
         out.add("onlineUsers", gson.toJsonTree(state.getOnlineUsersInServer(srv.id)));
         out.add("voiceChannels", state.buildVoiceMapForServer(channels));
